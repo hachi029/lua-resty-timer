@@ -59,6 +59,7 @@ end
 
 
 
+-- new() timer_at(interval, handler, timer_id) -> .
 local function handler(premature, id)
   local next_interval
   while true do
@@ -70,20 +71,24 @@ local function handler(premature, id)
 
       local registry = self.detached and anchor_registry or gc_registry
 
+      -- 取消
       if self.cancel_flag then  -- timer was cancelled, but not yet GC'ed, exit
         return
       end
 
+      -- 即将退出
       if premature then   -- premature, so we're being cancelled by the system
         self.premature_reason = self.premature_reason or CANCEL_SYSTEM
         return self:cancel()
       end
 
+      -- 单次执行
       if not self.recurring then
         -- not recurring, so must make available for GC
         registry[id] = nil
         self.id = nil
 
+        -- 调用业务函数
         self.cb_expire(unpack(self.args))  -- not recurring, so no pcall required
         return
       end
@@ -91,10 +96,15 @@ local function handler(premature, id)
       -- from here only recurring timers
 
       local execute = true
+      -- node-wide timers
       if self.key_name then
         -- node wide timer, so validate we're up to run
+        -- https://github.com/openresty/lua-nginx-module?tab=readme-ov-file#ngxshareddictadd
+        -- Just like the set method, but only stores the key-value pair into the dictionary ngx.shared.DICT if the key does not exist.
+        -- ngx.shared.DICT:add(key, value, exptime?, flags?)
         local ok, err = self.shm:add(self.key_name, true, self.interval - 0.001)
         if not ok then
+          -- 其他节点正在执行
           if err == "exists" then
             execute = false -- we're not up
           else
@@ -103,10 +113,12 @@ local function handler(premature, id)
         end
       end
 
+      -- 本节点执行
       if execute then
         -- clear jitter on first expiry
         self.jitter = 0
         self.sub_jitter = 0
+        -- 调用业务函数
         local ok, err = xpcall(self.cb_expire, debug.traceback, unpack(self.args))
         if not ok then
           ngx.log(ngx.ERR, LOG_PREFIX, "timer callback failed with: ", tostring(err))
@@ -217,6 +229,7 @@ end
 --     self.timer = nil
 --   end
 -- end
+-- https://github.com/hachi029/lua-resty-timer
 local function new(opts, ...)
   local self = {
     -- timer basics
@@ -243,6 +256,7 @@ local function new(opts, ...)
     expire = nil,                -- time when timer expires
   }
 
+  -- 参数校验
   assert(self.interval, "expected 'interval' to be a number")
   assert(self.interval >= 0, "expected 'interval' to be greater than or equal to 0")
   assert(type(self.cb_expire) == "function", "expected 'expire' to be a function")
@@ -279,9 +293,11 @@ local function new(opts, ...)
     self.jitter = 0
     self.sub_jitter = 0
   end
+  -- -- key-name to use for node-wide timers
   if self.key_name then
     assert(type(self.key_name) == "string", "expected 'key_name' to be a string")
     assert(opts.shm_name, "'shm_name' is required when specifying 'key_name'")
+    --  shm to use for node-wide timers
     self.shm = ngx.shared[opts.shm_name]
     assert(self.shm, "shm by name '" .. tostring(opts.shm_name) .. "' not found")
     self.key_name = KEY_PREFIX .. self.key_name
@@ -292,6 +308,7 @@ local function new(opts, ...)
   local interval = self.sub_interval + self.sub_jitter
   interval = self.immediate and 0 or interval
 
+  -- 立即执行一次
   local ok, err = timer_at(interval, handler, timer_id)
   if ok then
     local registry = self.detached and anchor_registry or gc_registry
